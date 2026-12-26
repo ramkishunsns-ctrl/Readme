@@ -12,6 +12,8 @@ TELEGRAM_CHAT_ID = "6073534626"
 FO_URL = "https://nsearchives.nseindia.com/content/fo/fo_mktlots.csv"
 INDEXES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SYMBOL"}
 STOCKS = {}  # symbol -> company name
+MIN_MOVE = 3.0  # alert only if the share is up or down this % today
+MOVES = {}
 
 KEYWORDS = ["bonus", "split", "buyback", "buy-back", "dividend", "merger", "demerger",
     "amalgamation", "acquisition", "acquire", "stake", "open offer", "offer for sale",
@@ -61,7 +63,26 @@ def match(item):
     words = [k for k in KEYWORDS if has(k, text)]
     return (stock, words) if stock and words else None
 
-def recent(item, hours=24):
+def day_move(name):
+    """Today's % change (Yahoo Finance). None = market data not from today. 'unknown' = lookup failed."""
+    if name not in MOVES:
+        sym = next(k for k, v in STOCKS.items() if v == name)
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(sym)}.NS?range=1d&interval=1d"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                m = json.load(r)["chart"]["result"][0]["meta"]
+            ist = lambda t: datetime.fromtimestamp(t + 19800, timezone.utc).date()
+            if ist(m["regularMarketTime"]) != ist(time.time()):
+                MOVES[name] = None
+            else:
+                MOVES[name] = (m["regularMarketPrice"] / m["chartPreviousClose"] - 1) * 100
+        except Exception as e:
+            print("Price check failed:", sym, e)
+            MOVES[name] = "unknown"
+    return MOVES[name]
+
+def recent(item, hours=72):
     try:
         d = parsedate_to_datetime(item["pubDate"])
         if d.tzinfo is None:
@@ -80,7 +101,7 @@ def check(seen):
     feeds = list(NSE_FEEDS)
     names = list(STOCKS.values())
     for i in range(0, len(names), 10):  # 10 stocks per search
-        q = urllib.parse.quote("(" + " OR ".join(f'"{n}"' for n in names[i:i + 10]) + ") share when:1d")
+        q = urllib.parse.quote("(" + " OR ".join(f'"{n}"' for n in names[i:i + 10]) + ") share when:3d")
         feeds.append(f"https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en")
     for url in feeds:
         try:
@@ -89,7 +110,11 @@ def check(seen):
                 hit = match(item)
                 if key in seen or not hit or not recent(item):
                     continue
-                send(f"ALERT: {hit[0]} ({', '.join(hit[1])})\n{item['title']}\n{item['link']}")
+                move = day_move(hit[0])
+                if move is None or (move != "unknown" and abs(move) < MIN_MOVE):
+                    continue  # not marked seen, so it is checked again next run
+                label = "price check failed" if move == "unknown" else f"{move:+.1f}% today"
+                send(f"ALERT: {hit[0]} {label} ({', '.join(hit[1])})\n{item['title']}\n{item['link']}")
                 seen[key] = time.time()
                 time.sleep(1)  # Telegram limits message speed
         except Exception as e:
